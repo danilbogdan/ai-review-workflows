@@ -163,8 +163,10 @@ class WorkflowRenderTests(unittest.TestCase):
         self.assertNotIn("pull_request_target", caller_text)
         self.assertNotIn("secrets: inherit", rendered)
         self.assertNotIn("secrets: inherit", caller_text)
-        self.assertIn("ai-code-review-${{ github.repository }}", rendered)
-        self.assertIn("ai-security-review-${{ github.repository }}", rendered)
+        self.assertIn("ai-review-${{ github.repository }}", rendered)
+        self.assertIn("[AI Review]", rendered)
+        self.assertIn('default: "flex"', template_text)
+        self.assertIn('default: "sparse"', template_text)
 
 
 if __name__ == "__main__":

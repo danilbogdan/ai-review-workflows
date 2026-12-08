@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent
 TEMPLATE_PATH = ROOT / ".github" / "workflows" / "pr-review.yml.tmpl"
 OUTPUT_PATH = ROOT / ".github" / "workflows" / "pr-review.yml"
 CODE_PROMPT_PATH = ROOT / "prompts" / "code-review.md"
-SECURITY_PROMPT_PATH = ROOT / "prompts" / "security-review.md"
+COMBINED_PROMPT_PATH = ROOT / "prompts" / "combined-review.md"
 VERDICT_GATE_PATH = ROOT / "scripts" / "verdict_gate.py"
 
 FORBIDDEN_MARKERS = (
@@ -153,14 +153,14 @@ def _indent_block(text: str, spaces: int = 10) -> str:
 def render_workflow_text() -> str:
     template = TEMPLATE_PATH.read_text(encoding="utf-8")
     code_prompt = CODE_PROMPT_PATH.read_text(encoding="utf-8")
-    security_prompt = SECURITY_PROMPT_PATH.read_text(encoding="utf-8")
+    combined_prompt = COMBINED_PROMPT_PATH.read_text(encoding="utf-8")
     verdict_gate = VERDICT_GATE_PATH.read_text(encoding="utf-8")
 
     for label, content in (
         ("META_SCRIPT", META_SCRIPT),
         ("PREPARE_PROMPT_SCRIPT", PREPARE_PROMPT_SCRIPT),
         ("prompts/code-review.md", code_prompt),
-        ("prompts/security-review.md", security_prompt),
+        ("prompts/combined-review.md", combined_prompt),
         ("scripts/verdict_gate.py", verdict_gate),
     ):
         for marker in FORBIDDEN_MARKERS:
@@ -172,7 +172,7 @@ def render_workflow_text() -> str:
         "          {{META_SCRIPT}}": _indent_block(META_SCRIPT),
         "          {{PREPARE_PROMPT_SCRIPT}}": _indent_block(PREPARE_PROMPT_SCRIPT),
         "          {{CODE_REVIEW_PROMPT}}": _indent_block(code_prompt),
-        "          {{SECURITY_REVIEW_PROMPT}}": _indent_block(security_prompt),
+        "          {{COMBINED_REVIEW_PROMPT}}": _indent_block(combined_prompt),
         "          {{VERDICT_GATE_SCRIPT}}": _indent_block(verdict_gate),
     }
 

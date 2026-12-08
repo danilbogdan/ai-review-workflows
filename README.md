@@ -1,15 +1,12 @@
 # ai-review-workflows
 
-Reusable GitHub Actions workflow for automated **Code Review** + **Security Review** on Pull Requests using Google Gemini (`derailed-dash/gemini-review-action`, pinned by commit SHA).
+Reusable GitHub Actions workflow for automated **Code & Security Review** on Pull Requests using Google Gemini (`derailed-dash/gemini-review-action`, pinned by commit SHA).
 
 ## What It Runs
 
-Every qualifying PR runs two independent parallel jobs:
+Every qualifying PR runs a single cost-efficient job (`AI Code & Security Review`) that covers both **Engineering/Architecture** (`AGENTS.md`, invariants, bugs, tests/hygiene) and **Security Assessment** (secrets, injection/XSS/SSRF, auth/isolation, GitHub Actions supply-chain risks) in one Gemini pass (`service_tier: flex` 50% off, `context_mode: sparse` by default). Set `security_review: false` to run code review only (`[Code Review]`).
 
-1. **`AI Code Review` (`[Code Review]`)** — correctness, architecture, invariants, tests/hygiene, and compliance with `AGENTS.md` / repo rules. Tracks prior `[Code Review]` threads and ignores `[Security Review]` comments.
-2. **`AI Security Review` (`[Security Review]`)** — dedicated threat-model pass (secrets, injection/XSS/SSRF/traversal, auth/isolation, GitHub Actions supply-chain risks) with comment history disabled so it always evaluates from scratch.
-
-Both jobs emit OpenMA-style summaries (`Head SHA`, `Verdict: APPROVE | REQUEST_CHANGES | COMMENT`, `Scope`, and explicit `Verification & Limits`), plus inline diff comments. When `fail_on_critical` is `true` (default), a post-review gate turns the job check red if `Verdict == REQUEST_CHANGES` or any inline comment in that review has Critical (`🔴`) severity.
+The review emits an OpenMA-style summary (`Head SHA`, `Verdict: APPROVE | REQUEST_CHANGES | COMMENT`, `Scope`, and explicit `Verification & Limits`), plus inline diff comments. When `fail_on_critical` is `true` (default), a post-review gate turns the job check red if `Verdict == REQUEST_CHANGES` or any inline comment in that review has Critical (`🔴`) severity.
 
 ## Quickstart (Add to Any Repository)
 
@@ -68,15 +65,15 @@ Comment `/gemini-review` on an open internal PR (only `OWNER`, `MEMBER`, or `COL
 | :--- | :--- | :--- | :--- |
 | `gemini_model` | string | `"gemini-4-hydrogen"` | Gemini model ID |
 | `language` | string | `"English (US)"` | Language for review output |
-| `service_tier` | string | `"standard"` | `"standard"` or `"flex"` (50% off, higher latency) |
+| `service_tier` | string | `"flex"` | `"flex"` (50% off tokens) or `"standard"` |
 | `thinking_level` | string | `""` | Override thinking level (`""` lets pre-flight router decide) |
-| `security_review` | boolean | `true` | Enable parallel `AI Security Review` job |
+| `security_review` | boolean | `true` | Include dedicated Security Assessment pass in the review |
 | `fail_on_critical` | boolean | `true` | Fail job check on `REQUEST_CHANGES` or `🔴` inline comments |
 | `skip_if_no_api_key` | boolean | `true` | Skip cleanly with warning when `GEMINI_API_KEY` is missing |
 | `diff_exclude_patterns` | string | `""` | Comma-separated globs excluded from PR diff review |
 | `context_exclude_patterns` | string | `""` | Comma-separated globs excluded from codebase context |
 | `extra_context_files` | string | `""` | Comma-separated files always attached to context |
-| `context_mode` | string | `"auto"` | `"auto"`, `"full"`, `"sparse"`, or `"diff_only"` |
+| `context_mode` | string | `"sparse"` | `"sparse"`, `"auto"`, `"full"`, or `"diff_only"` |
 | `enable_preflight_router` | boolean | `true` | Enable Decisions API pre-flight routing & `.agents/skills/` injection |
 | `skip_inline_suggestions` | boolean | `true` | Skip re-review on commits created by applying UI inline suggestions |
 

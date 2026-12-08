@@ -15,17 +15,17 @@ on:
         required: false
         default: "English (US)"
       service_tier:
-        description: "Gemini inference tier ('standard' or 'flex')"
+        description: "Gemini inference tier ('flex' for 50% off or 'standard')"
         type: string
         required: false
-        default: "standard"
+        default: "flex"
       thinking_level:
         description: "Explicit thinking level override (empty = auto pre-flight router)"
         type: string
         required: false
         default: ""
       security_review:
-        description: "Run parallel AI Security Review job alongside AI Code Review"
+        description: "Include dedicated Security Assessment pass inside the review"
         type: boolean
         required: false
         default: true
@@ -55,10 +55,10 @@ on:
         required: false
         default: ""
       context_mode:
-        description: "Codebase context mode ('auto', 'full', 'sparse', 'diff_only')"
+        description: "Codebase context mode ('sparse', 'auto', 'full', or 'diff_only')"
         type: string
         required: false
-        default: "auto"
+        default: "sparse"
       enable_preflight_router:
         description: "Enable Gemini Decisions API pre-flight router and skill matching"
         type: boolean
@@ -75,8 +75,8 @@ on:
         required: false
 
 jobs:
-  code-review:
-    name: AI Code Review
+  review:
+    name: AI Code & Security Review
     if: |
       (
         github.event_name == 'pull_request' &&
@@ -91,7 +91,7 @@ jobs:
       )
     runs-on: ubuntu-latest
     concurrency:
-      group: ai-code-review-${{ github.repository }}-${{ github.event.pull_request.number || github.event.issue.number }}
+      group: ai-review-${{ github.repository }}-${{ github.event.pull_request.number || github.event.issue.number }}
       cancel-in-progress: true
     permissions:
       contents: read
@@ -211,8 +211,47 @@ jobs:
         if: ${{ success() && steps.meta.outputs.should_run == 'true' }}
         env:
           HEAD_SHA: ${{ steps.meta.outputs.head_sha }}
+          SECURITY_REVIEW: ${{ inputs.security_review && 'true' || 'false' }}
         run: |
-          cat <<'__AI_REVIEW_ROLE_PROMPT_EOF__' > "$RUNNER_TEMP/role_prompt.md"
+          if [ "$SECURITY_REVIEW" = "true" ]; then
+            cat <<'__AI_REVIEW_ROLE_PROMPT_EOF__' > "$RUNNER_TEMP/role_prompt.md"
+          You are acting as a combined **Code & Security Reviewer** (`[AI Review]`) performing both an engineering review and an adversarial security review in a single pass.
+
+          ## Scope & Review Axes
+          Evaluate both dimensions cleanly without repeating yourself:
+          1. **Engineering & Architecture:** correctness, bugs, regressions, broken invariants, edge cases, module ownership (deep modules over shallow wrappers), tests/behavioral verification, change hygiene, and compliance with `AGENTS.md` / repository rules and PR scope.
+          2. **Security & Trust Boundaries:** hardcoded secrets/tokens/keys/PII; command/shell/SQL/XSS/MDX/template injection, path traversal, and SSRF; authentication, authorization, and tenant/data isolation; unsafe external links/redirects; GitHub Actions security (`pull_request_target`, untrusted `${{ github.event.* }}` interpolation inside `run:`, excessive `GITHUB_TOKEN` permissions, unpinned risky actions); and risky new dependencies or deserialization.
+
+          Track your own prior `[AI Review]` comments and developer replies: do not re-raise findings already fixed or reasonably justified; clearly note if a blocking issue remains unfixed.
+
+          ## Output Format Requirement (Mandatory)
+          OVERRIDE any generic brevity hint for the `summary` JSON field. Format the `summary` field using this EXACT Markdown layout:
+
+          ```markdown
+          [AI Review]
+          **Head SHA:** `{HEAD_SHA}`
+          **Verdict:** APPROVE | REQUEST_CHANGES | COMMENT
+
+          ### Scope & Plan Compliance
+          - Concise check of alignment with the PR goal/description, `AGENTS.md` / repo rules, and whether changes stay bounded without unrelated edits.
+
+          ### Code Architecture & Behavior
+          - Concise summary of functional, architectural, invariant, or test/hygiene findings (or confirm none found).
+
+          ### Security Assessment
+          - Trust boundaries touched and security findings across secrets, injection/XSS/SSRF, auth/isolation, CI/supply-chain, and deps (or state clearly that no security concerns were found in the touched surface).
+
+          ### Verification & Limits
+          - Explicitly state that this is a static AI review: local builds, linters, test suites, DAST/secret scanners, and runtime executions were NOT run by this reviewer. Never claim CI passed unless directly evidenced in provided context. Never merge or deploy.
+          ```
+
+          ## Verdict Rubric
+          - `REQUEST_CHANGES`: ONLY when there is at least one concrete bug, data-loss/corruption risk, broken invariant, clear blocking violation of `AGENTS.md` / repo rules, or real/high-confidence security vulnerability (`🔴` Critical or blocking `🟠` High inline finding). Never use `REQUEST_CHANGES` for style nits or optional suggestions.
+          - `APPROVE`: When no blocking code or security issues exist (non-blocking `🟡` Medium / `🟢` Low suggestions are allowed).
+          - `COMMENT`: When critical context or trust-boundary evidence needed for a verdict is genuinely missing.
+          __AI_REVIEW_ROLE_PROMPT_EOF__
+          else
+            cat <<'__AI_REVIEW_ROLE_PROMPT_EOF__' > "$RUNNER_TEMP/role_prompt.md"
           You are acting as an independent **Code Reviewer** (`[Code Review]`).
           Focus strictly on correctness, architecture, invariants, tests, change hygiene, and compliance with repository rules (`AGENTS.md`, skills, and PR scope).
 
@@ -244,6 +283,7 @@ jobs:
           - `APPROVE`: When no blocking issues exist (non-blocking `🟡` Medium / `🟢` Low suggestions are allowed).
           - `COMMENT`: When critical context needed for a verdict is genuinely missing or ambiguous.
           __AI_REVIEW_ROLE_PROMPT_EOF__
+          fi
           python3 - <<'__AI_REVIEW_PREPARE_EOF__'
           import os
           import secrets
@@ -307,589 +347,8 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ steps.meta.outputs.pr_number }}
           HEAD_SHA: ${{ steps.meta.outputs.head_sha }}
-          ROLE_TAG: "[Code Review]"
-          STATUS_CONTEXT: "ai-review / code"
-          START_TIME: ${{ steps.meta.outputs.start_time }}
-          FAIL_ON_CRITICAL: ${{ inputs.fail_on_critical && 'true' || 'false' }}
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          python3 - <<'__AI_REVIEW_GATE_EOF__'
-          #!/usr/bin/env python3
-          """Post-review verdict gate for reusable AI PR review jobs.
-
-          Inspects GitHub PR reviews (or fallback issue comments) created by this job on
-          the current HEAD_SHA after START_TIME, summarizes the verdict into
-          GITHUB_STEP_SUMMARY, optionally sets a commit status on issue_comment runs,
-          and exits non-zero if fail_on_critical is enabled and a blocker was raised.
-          """
-
-          from __future__ import annotations
-
-          import json
-          import os
-          import re
-          import sys
-          import urllib.error
-          import urllib.request
-          from datetime import datetime, timedelta, timezone
-
-          _VERDICT_RE = re.compile(
-              r"(?:^|\n)\s*(?:\*\*|__)?Verdict:?(?:\*\*|__)?\s*[`*]*(APPROVE|REQUEST_CHANGES|COMMENT)\b",
-              re.IGNORECASE,
-          )
-
-
-          def parse_iso_timestamp(value: str | None) -> datetime | None:
-              if not value:
-                  return None
-              raw = value.strip()
-              if raw.endswith("Z"):
-                  raw = raw[:-1] + "+00:00"
-              try:
-                  dt = datetime.fromisoformat(raw)
-              except ValueError:
-                  return None
-              if dt.tzinfo is None:
-                  dt = dt.replace(tzinfo=timezone.utc)
-              return dt.astimezone(timezone.utc)
-
-
-          def parse_verdict(body: str | None) -> str | None:
-              if not body:
-                  return None
-              match = _VERDICT_RE.search(body)
-              if not match:
-                  return None
-              return match.group(1).upper()
-
-
-          def matches_role(body: str | None, role_tag: str) -> bool:
-              if not body or not role_tag:
-                  return False
-              return role_tag.lower() in body.lower()
-
-
-          def is_bot_author(item: dict) -> bool:
-              user = item.get("user") or {}
-              login = str(user.get("login") or "").lower()
-              user_type = str(user.get("type") or "").lower()
-              return login == "github-actions[bot]" or login.endswith("[bot]") or user_type == "bot"
-
-
-          def count_critical_inline(comments: list[dict]) -> int:
-              count = 0
-              for c in comments:
-                  body = (c.get("body") or "").lstrip()
-                  if body.startswith("🔴"):
-                      count += 1
-              return count
-
-
-          def select_matching_review(
-              reviews: list[dict],
-              *,
-              role_tag: str,
-              head_sha: str,
-              start_ts: datetime,
-              skew_seconds: int = 10,
-          ) -> dict | None:
-              cutoff = start_ts - timedelta(seconds=skew_seconds)
-              matches: list[tuple[datetime, int, dict]] = []
-              for rev in reviews:
-                  if not is_bot_author(rev):
-                      continue
-                  if head_sha and rev.get("commit_id") != head_sha:
-                      continue
-                  submitted = parse_iso_timestamp(rev.get("submitted_at"))
-                  if submitted is None or submitted < cutoff:
-                      continue
-                  if not matches_role(rev.get("body"), role_tag):
-                      continue
-                  matches.append((submitted, int(rev.get("id") or 0), rev))
-              if not matches:
-                  return None
-              matches.sort(key=lambda item: (item[0], item[1]))
-              return matches[-1][2]
-
-
-          def select_fallback_comment(
-              issue_comments: list[dict],
-              *,
-              role_tag: str,
-              start_ts: datetime,
-              skew_seconds: int = 10,
-          ) -> dict | None:
-              cutoff = start_ts - timedelta(seconds=skew_seconds)
-              matches: list[tuple[datetime, int, dict]] = []
-              for comment in issue_comments:
-                  if not is_bot_author(comment):
-                      continue
-                  created = parse_iso_timestamp(comment.get("created_at"))
-                  if created is None or created < cutoff:
-                      continue
-                  if not matches_role(comment.get("body"), role_tag):
-                      continue
-                  matches.append((created, int(comment.get("id") or 0), comment))
-              if not matches:
-                  return None
-              matches.sort(key=lambda item: (item[0], item[1]))
-              return matches[-1][2]
-
-
-          def filter_fallback_inline_comments(
-              pr_comments: list[dict],
-              *,
-              head_sha: str,
-              start_ts: datetime,
-              skew_seconds: int = 10,
-          ) -> list[dict]:
-              cutoff = start_ts - timedelta(seconds=skew_seconds)
-              matched: list[dict] = []
-              for comment in pr_comments:
-                  if not is_bot_author(comment):
-                      continue
-                  if head_sha and comment.get("commit_id") != head_sha:
-                      continue
-                  created = parse_iso_timestamp(comment.get("created_at"))
-                  if created is None or created < cutoff:
-                      continue
-                  matched.append(comment)
-              return matched
-
-
-          def evaluate_gate(
-              verdict: str | None,
-              critical_count: int,
-              fail_on_critical: bool,
-          ) -> tuple[bool, str]:
-              if not fail_on_critical:
-                  return False, "fail_on_critical is disabled; check stays informational."
-              reasons: list[str] = []
-              if verdict == "REQUEST_CHANGES":
-                  reasons.append("Verdict is REQUEST_CHANGES")
-              if critical_count > 0:
-                  reasons.append(f"{critical_count} Critical (🔴) inline finding(s)")
-              if reasons:
-                  return True, "; ".join(reasons)
-              return False, f"Passed (Verdict: {verdict or 'unspecified'}, Critical inline: 0)"
-
-
-          def _api_request(
-              url: str,
-              token: str,
-              *,
-              method: str = "GET",
-              payload: dict | None = None,
-              timeout: int = 20,
-          ) -> tuple[int, object]:
-              headers = {
-                  "Authorization": f"Bearer {token}",
-                  "Accept": "application/vnd.github+json",
-                  "X-GitHub-Api-Version": "2022-11-28",
-                  "User-Agent": "ai-review-workflows-verdict-gate",
-              }
-              data = None
-              if payload is not None:
-                  data = json.dumps(payload).encode("utf-8")
-                  headers["Content-Type"] = "application/json"
-              req = urllib.request.Request(url, data=data, headers=headers, method=method)
-              try:
-                  with urllib.request.urlopen(req, timeout=timeout) as resp:
-                      raw = resp.read().decode("utf-8")
-                      return resp.status, json.loads(raw) if raw else {}
-              except urllib.error.HTTPError as exc:
-                  body = exc.read().decode("utf-8", errors="replace")
-                  raise RuntimeError(f"GitHub API {method} {url} failed with HTTP {exc.code}: {body}") from exc
-
-
-          def _api_paginate(base_url: str, token: str, *, timeout: int = 20) -> list[dict]:
-              items: list[dict] = []
-              page = 1
-              sep = "&" if "?" in base_url else "?"
-              while True:
-                  url = f"{base_url}{sep}per_page=100&page={page}"
-                  _, data = _api_request(url, token, timeout=timeout)
-                  if not isinstance(data, list) or not data:
-                      break
-                  items.extend(data)
-                  if len(data) < 100:
-                      break
-                  page += 1
-              return items
-
-
-          def _append_summary(markdown: str) -> None:
-              summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
-              if not summary_path:
-                  return
-              try:
-                  with open(summary_path, "a", encoding="utf-8") as fh:
-                      fh.write(markdown.rstrip() + "\n\n")
-              except OSError as exc:
-                  print(f"::warning::Could not write GITHUB_STEP_SUMMARY: {exc}", file=sys.stderr)
-
-
-          def _post_commit_status(
-              *,
-              repo: str,
-              head_sha: str,
-              token: str,
-              context: str,
-              state: str,
-              description: str,
-              target_url: str | None = None,
-          ) -> None:
-              payload: dict[str, str] = {
-                  "state": state,
-                  "context": context,
-                  "description": description[:140],
-              }
-              if target_url:
-                  payload["target_url"] = target_url
-              try:
-                  _api_request(
-                      f"https://api.github.com/repos/{repo}/statuses/{head_sha}",
-                      token,
-                      method="POST",
-                      payload=payload,
-                  )
-              except RuntimeError as exc:
-                  print(f"::warning::Could not post commit status '{context}': {exc}", file=sys.stderr)
-
-
-          def main() -> int:
-              token = os.environ.get("GH_TOKEN", "").strip()
-              repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
-              pr_number = os.environ.get("PR_NUMBER", "").strip()
-              head_sha = os.environ.get("HEAD_SHA", "").strip()
-              role_tag = os.environ.get("ROLE_TAG", "").strip()
-              status_context = os.environ.get("STATUS_CONTEXT", "").strip() or "ai-review"
-              start_ts = parse_iso_timestamp(os.environ.get("START_TIME", ""))
-              fail_on_critical = os.environ.get("FAIL_ON_CRITICAL", "true").strip().lower() in ("true", "1", "yes")
-              event_name = os.environ.get("EVENT_NAME", "").strip()
-
-              if not token or not repo or not pr_number or not head_sha or not role_tag or start_ts is None:
-                  print("::error::Missing required environment variables for verdict_gate.py", file=sys.stderr)
-                  return 1
-
-              reviews = _api_paginate(f"https://api.github.com/repos/{repo}/pulls/{pr_number}/reviews", token)
-              matched_review = select_matching_review(reviews, role_tag=role_tag, head_sha=head_sha, start_ts=start_ts)
-
-              body = ""
-              review_url = ""
-              critical_count = 0
-              source_kind = ""
-
-              if matched_review is not None:
-                  source_kind = "PR Review"
-                  body = matched_review.get("body") or ""
-                  review_url = matched_review.get("html_url") or ""
-                  review_comments = _api_paginate(
-                      f"https://api.github.com/repos/{repo}/pulls/{pr_number}/reviews/{matched_review['id']}/comments",
-                      token,
-                  )
-                  critical_count = count_critical_inline(review_comments)
-              else:
-                  issue_comments = _api_paginate(f"https://api.github.com/repos/{repo}/issues/{pr_number}/comments", token)
-                  fallback = select_fallback_comment(issue_comments, role_tag=role_tag, start_ts=start_ts)
-                  if fallback is not None:
-                      source_kind = "Fallback Issue Comment"
-                      body = fallback.get("body") or ""
-                      review_url = fallback.get("html_url") or ""
-                      pr_comments = _api_paginate(f"https://api.github.com/repos/{repo}/pulls/{pr_number}/comments", token)
-                      matched_inline = filter_fallback_inline_comments(
-                          pr_comments,
-                          head_sha=head_sha,
-                          start_ts=start_ts,
-                      )
-                      critical_count = count_critical_inline(matched_inline)
-
-              if not source_kind:
-                  note = (
-                      f"### {role_tag} Gate\n\n"
-                      f"- **Head SHA:** `{head_sha}`\n"
-                      f"- **Result:** Skipped / no new review posted (for example, `skip_inline_suggestions` or excluded diff paths).\n"
-                  )
-                  _append_summary(note)
-                  print(f"No new review posted for {role_tag} on {head_sha[:7]}; passing gracefully.")
-                  return 0
-
-              verdict = parse_verdict(body)
-              should_fail, reason = evaluate_gate(verdict, critical_count, fail_on_critical)
-
-              link_md = f"[View review]({review_url})" if review_url else "N/A"
-              gate_badge = f"FAIL — {reason}" if should_fail else f"PASS — {reason}"
-              _append_summary(
-                  f"### {role_tag} Gate\n\n"
-                  f"| Field | Value |\n"
-                  f"| :--- | :--- |\n"
-                  f"| **Head SHA** | `{head_sha}` |\n"
-                  f"| **Source** | {source_kind} ({link_md}) |\n"
-                  f"| **Verdict** | `{verdict or 'UNSPECIFIED'}` |\n"
-                  f"| **Critical (`🔴`) Inline Comments** | {critical_count} |\n"
-                  f"| **Gate (`fail_on_critical={str(fail_on_critical).lower()}`)** | {gate_badge} |\n"
-              )
-
-              if event_name != "pull_request":
-                  status_state = "failure" if should_fail else "success"
-                  desc = f"{role_tag} {verdict or 'DONE'}: {reason}"
-                  _post_commit_status(
-                      repo=repo,
-                      head_sha=head_sha,
-                      token=token,
-                      context=status_context,
-                      state=status_state,
-                      description=desc,
-                      target_url=review_url or None,
-                  )
-
-              if should_fail:
-                  print(f"::error::{role_tag} blocked on {head_sha[:7]}: {reason}", file=sys.stderr)
-                  return 1
-
-              print(f"{role_tag} gate passed on {head_sha[:7]}: {reason}")
-              return 0
-
-
-          if __name__ == "__main__":
-              raise SystemExit(main())
-          __AI_REVIEW_GATE_EOF__
-
-  security-review:
-    name: AI Security Review
-    if: |
-      inputs.security_review && (
-        (
-          github.event_name == 'pull_request' &&
-          !github.event.pull_request.draft &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
-          github.event.pull_request.user.type != 'Bot'
-        ) || (
-          github.event_name == 'issue_comment' &&
-          github.event.issue.pull_request &&
-          startsWith(github.event.comment.body, '/gemini-review') &&
-          contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
-        )
-      )
-    runs-on: ubuntu-latest
-    concurrency:
-      group: ai-security-review-${{ github.repository }}-${{ github.event.pull_request.number || github.event.issue.number }}
-      cancel-in-progress: true
-    permissions:
-      contents: read
-      pull-requests: write
-      issues: write
-      statuses: write
-      checks: write
-    steps:
-      - name: Preflight & PR metadata
-        id: meta
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          SKIP_IF_NO_API_KEY: ${{ inputs.skip_if_no_api_key && 'true' || 'false' }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          GITHUB_EVENT_NAME: ${{ github.event_name }}
-          GITHUB_EVENT_PATH: ${{ github.event_path }}
-        run: |
-          python3 - <<'__AI_REVIEW_META_EOF__'
-          import json
-          import os
-          import sys
-          import urllib.request
-          from datetime import datetime, timezone
-
-
-          def set_output(key: str, value: str) -> None:
-              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-                  fh.write(f"{key}={value}\n")
-
-
-          def append_summary(markdown: str) -> None:
-              path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
-              if path:
-                  with open(path, "a", encoding="utf-8") as fh:
-                      fh.write(markdown.rstrip() + "\n\n")
-
-
-          repo = os.environ["GITHUB_REPOSITORY"]
-          event_name = os.environ["GITHUB_EVENT_NAME"]
-          api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-          skip_no_key = os.environ.get("SKIP_IF_NO_API_KEY", "true").strip().lower() in ("true", "1", "yes")
-
-          if not api_key:
-              msg = (
-                  f"GEMINI_API_KEY secret is not configured in {repo}. "
-                  f"Set it with: gh secret set GEMINI_API_KEY -R {repo}"
-              )
-              if skip_no_key:
-                  print(f"::warning::{msg}", file=sys.stderr)
-                  append_summary(
-                      "### AI Review Skipped (`GEMINI_API_KEY` missing)\n\n"
-                      f"`GEMINI_API_KEY` is not set in `{repo}`.\n\n"
-                      "Enable reviews by running:\n```bash\n"
-                      f"gh secret set GEMINI_API_KEY -R {repo}\n"
-                      "```\n"
-                  )
-                  set_output("should_run", "false")
-                  raise SystemExit(0)
-              print(f"::error::{msg}", file=sys.stderr)
-              raise SystemExit(1)
-
-          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as fh:
-              event = json.load(fh)
-
-          if event_name == "pull_request":
-              pr = event["pull_request"]
-              pr_number = str(pr["number"])
-              head_sha = pr["head"]["sha"]
-              head_repo = (pr.get("head", {}).get("repo") or {}).get("full_name", "")
-              is_fork = head_repo != repo
-          elif event_name == "issue_comment":
-              pr_number = str(event["issue"]["number"])
-              req = urllib.request.Request(
-                  f"https://api.github.com/repos/{repo}/pulls/{pr_number}",
-                  headers={
-                      "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
-                      "Accept": "application/vnd.github+json",
-                      "X-GitHub-Api-Version": "2022-11-28",
-                      "User-Agent": "ai-review-workflows-meta",
-                  },
-              )
-              with urllib.request.urlopen(req, timeout=20) as resp:
-                  pr = json.loads(resp.read().decode("utf-8"))
-              if pr.get("state") != "open":
-                  print(f"::notice::Skipping closed PR #{pr_number}", file=sys.stderr)
-                  set_output("should_run", "false")
-                  raise SystemExit(0)
-              head_sha = pr["head"]["sha"]
-              head_repo = (pr.get("head", {}).get("repo") or {}).get("full_name", "")
-              is_fork = head_repo != repo
-          else:
-              print(f"::warning::Unsupported event '{event_name}'", file=sys.stderr)
-              set_output("should_run", "false")
-              raise SystemExit(0)
-
-          if is_fork:
-              print(f"::notice::Skipping fork PR #{pr_number} for secret protection.", file=sys.stderr)
-              set_output("should_run", "false")
-              raise SystemExit(0)
-
-          start_time = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-          set_output("should_run", "true")
-          set_output("pr_number", pr_number)
-          set_output("head_sha", head_sha)
-          set_output("start_time", start_time)
-          __AI_REVIEW_META_EOF__
-
-      - name: Checkout PR head
-        if: ${{ success() && steps.meta.outputs.should_run == 'true' }}
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ steps.meta.outputs.head_sha }}
-
-      - name: Prepare role instructions
-        id: prompt
-        if: ${{ success() && steps.meta.outputs.should_run == 'true' }}
-        env:
-          HEAD_SHA: ${{ steps.meta.outputs.head_sha }}
-        run: |
-          cat <<'__AI_REVIEW_ROLE_PROMPT_EOF__' > "$RUNNER_TEMP/role_prompt.md"
-          You are acting as an independent **Security Reviewer** (`[Security Review]`).
-          Perform a focused, adversarial threat-model review of the PR changes and surrounding trust boundaries.
-
-          ## Independence & Scope Rules
-          - Form an independent security assessment from the diff and repository context.
-          - Stay strictly in the Security Review lane: do NOT comment on general code style, naming, formatting, or non-security refactoring.
-
-          ## Output Format Requirement (Mandatory)
-          OVERRIDE any generic brevity hint for the `summary` JSON field. Format the `summary` field using this EXACT Markdown layout:
-
-          ```markdown
-          [Security Review]
-          **Head SHA:** `{HEAD_SHA}`
-          **Verdict:** APPROVE | REQUEST_CHANGES | COMMENT
-
-          ### Scope & Security Invariants
-          - Trust boundaries, untrusted inputs, credentials, external integrations, or CI execution paths touched by this PR.
-
-          ### Security Assessment
-          - Evaluate: hardcoded secrets/tokens/keys/PII; command/shell/SQL/XSS/MDX/template injection, path traversal, and SSRF; authentication, authorization, and tenant/data isolation; unsafe external links/redirects; GitHub Actions security (`pull_request_target`, untrusted `${{ github.event.* }}` interpolation inside `run:`, excessive `GITHUB_TOKEN` permissions, unpinned risky third-party actions); and risky new dependencies or deserialization. State clearly if no security concerns were found in the touched surfaces.
-
-          ### Evidence & Verification Limits
-          - Explicitly state that this is a static security review: no dynamic scanning (DAST), dedicated secret scanner, dependency vulnerability audit, or runtime exploit verification was executed by this reviewer. Never merge or deploy.
-          ```
-
-          ## Verdict Rubric
-          - `REQUEST_CHANGES`: ONLY for real or high-confidence security vulnerabilities, leaked credentials/secrets, auth/isolation bypasses, exploitable injection/RCE/XSS, or dangerous CI/supply-chain exposures (`🔴` Critical or blocking `🟠` High inline finding).
-          - `APPROVE`: When no blocking security issues are found in the touched scope.
-          - `COMMENT`: When security invariants or external trust boundaries cannot be verified from available context.
-          __AI_REVIEW_ROLE_PROMPT_EOF__
-          python3 - <<'__AI_REVIEW_PREPARE_EOF__'
-          import os
-          import secrets
-          import sys
-          from pathlib import Path
-
-          role_path = Path(os.environ["RUNNER_TEMP"]) / "role_prompt.md"
-          text = role_path.read_text(encoding="utf-8").strip()
-          text = text.replace("{HEAD_SHA}", os.environ["HEAD_SHA"])
-
-          workspace_root = os.path.realpath(".")
-          for candidate in (".github/review-instruction-additions.md", "review-instruction-additions.md"):
-              full_path = os.path.realpath(candidate)
-              try:
-                  if os.path.commonpath([workspace_root, full_path]) != workspace_root:
-                      continue
-              except ValueError:
-                  continue
-              if os.path.isfile(full_path):
-                  try:
-                      additions = Path(full_path).read_text(encoding="utf-8").strip()
-                  except OSError as exc:
-                      print(f"::warning::Failed reading {candidate}: {exc}", file=sys.stderr)
-                      continue
-                  if additions:
-                      text = f"{text}\n\n## Repository-Specific Review Additions\n\n{additions}"
-                      break
-
-          delimiter = f"EOF_{secrets.token_hex(12)}"
-          while delimiter in text:
-              delimiter = f"EOF_{secrets.token_hex(12)}"
-
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-              fh.write(f"instructions<<{delimiter}\n{text}\n{delimiter}\n")
-          __AI_REVIEW_PREPARE_EOF__
-
-      - name: Run Gemini Review
-        if: ${{ success() && steps.meta.outputs.should_run == 'true' }}
-        uses: derailed-dash/gemini-review-action@90cd41c5d6617e75b7cbbc59f2a471984ca5aeed # v1.13.1
-        with:
-          gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          gemini_model: ${{ inputs.gemini_model }}
-          language: ${{ inputs.language }}
-          service_tier: ${{ inputs.service_tier }}
-          thinking_level: ${{ inputs.thinking_level }}
-          persona: "straight"
-          include_comment_history: "false"
-          custom_instructions: ${{ steps.prompt.outputs.instructions }}
-          diff_exclude_patterns: ${{ inputs.diff_exclude_patterns }}
-          context_exclude_patterns: ${{ inputs.context_exclude_patterns }}
-          extra_context_files: ${{ inputs.extra_context_files }}
-          context_mode: ${{ inputs.context_mode }}
-          enable_preflight_router: ${{ inputs.enable_preflight_router && 'true' || 'false' }}
-          skip_inline_suggestions: ${{ inputs.skip_inline_suggestions && 'true' || 'false' }}
-
-      - name: Evaluate verdict gate
-        if: ${{ success() && steps.meta.outputs.should_run == 'true' }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          PR_NUMBER: ${{ steps.meta.outputs.pr_number }}
-          HEAD_SHA: ${{ steps.meta.outputs.head_sha }}
-          ROLE_TAG: "[Security Review]"
-          STATUS_CONTEXT: "ai-review / security"
+          ROLE_TAG: ${{ inputs.security_review && '[AI Review]' || '[Code Review]' }}
+          STATUS_CONTEXT: "ai-review"
           START_TIME: ${{ steps.meta.outputs.start_time }}
           FAIL_ON_CRITICAL: ${{ inputs.fail_on_critical && 'true' || 'false' }}
           EVENT_NAME: ${{ github.event_name }}
