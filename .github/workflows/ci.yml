@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Test & Validate Workflows
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install PyYAML
+        run: pip install pyyaml
+
+      - name: Check rendered workflow sync
+        run: python3 scripts/render_workflow.py --check
+
+      - name: Validate workflow YAML syntax
+        run: |
+          python3 - <<'PY'
+          import pathlib, yaml
+          for path in sorted(pathlib.Path(".github/workflows").glob("*.yml")):
+              yaml.safe_load(path.read_text(encoding="utf-8"))
+              print(f"YAML OK: {path}")
+          yaml.safe_load(pathlib.Path("templates/caller-ai-review.yml").read_text(encoding="utf-8"))
+          print("YAML OK: templates/caller-ai-review.yml")
+          PY
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v

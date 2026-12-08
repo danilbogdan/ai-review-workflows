@@ -1,0 +1,267 @@
+name: AI PR Review
+
+on:
+  workflow_call:
+    inputs:
+      gemini_model:
+        description: "Gemini model to use"
+        type: string
+        required: false
+        default: "gemini-4-hydrogen"
+      language:
+        description: "Language for review summary and comments"
+        type: string
+        required: false
+        default: "English (US)"
+      service_tier:
+        description: "Gemini inference tier ('standard' or 'flex')"
+        type: string
+        required: false
+        default: "standard"
+      thinking_level:
+        description: "Explicit thinking level override (empty = auto pre-flight router)"
+        type: string
+        required: false
+        default: ""
+      security_review:
+        description: "Run parallel AI Security Review job alongside AI Code Review"
+        type: boolean
+        required: false
+        default: true
+      fail_on_critical:
+        description: "Fail job check on REQUEST_CHANGES verdict or 🔴 Critical inline findings"
+        type: boolean
+        required: false
+        default: true
+      skip_if_no_api_key:
+        description: "Warn and pass cleanly if GEMINI_API_KEY secret is not configured"
+        type: boolean
+        required: false
+        default: true
+      diff_exclude_patterns:
+        description: "Comma-separated globs excluded from PR diff review"
+        type: string
+        required: false
+        default: ""
+      context_exclude_patterns:
+        description: "Comma-separated globs excluded from codebase context"
+        type: string
+        required: false
+        default: ""
+      extra_context_files:
+        description: "Comma-separated static files always attached to context"
+        type: string
+        required: false
+        default: ""
+      context_mode:
+        description: "Codebase context mode ('auto', 'full', 'sparse', 'diff_only')"
+        type: string
+        required: false
+        default: "auto"
+      enable_preflight_router:
+        description: "Enable Gemini Decisions API pre-flight router and skill matching"
+        type: boolean
+        required: false
+        default: true
+      skip_inline_suggestions:
+        description: "Skip re-review when commit comes from accepting a GitHub inline suggestion"
+        type: boolean
+        required: false
+        default: true
+    secrets:
+      GEMINI_API_KEY:
+        description: "Google AI Studio Gemini API key"
+        required: false
+
+jobs:
+  code-review:
+    name: AI Code Review
+    if: |
+      (
+        github.event_name == 'pull_request' &&
+        !github.event.pull_request.draft &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.user.type != 'Bot'
+      ) || (
+        github.event_name == 'issue_comment' &&
+        github.event.issue.pull_request &&
+        startsWith(github.event.comment.body, '/gemini-review') &&
+        contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
+      )
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ai-code-review-${{ github.repository }}-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      statuses: write
+      checks: write
+    steps:
+      - name: Preflight & PR metadata
+        id: meta
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SKIP_IF_NO_API_KEY: ${{ inputs.skip_if_no_api_key && 'true' || 'false' }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_EVENT_PATH: ${{ github.event_path }}
+        run: |
+          python3 - <<'__AI_REVIEW_META_EOF__'
+          {{META_SCRIPT}}
+          __AI_REVIEW_META_EOF__
+
+      - name: Checkout PR head
+        if: ${{ success() && steps.meta.outputs.should_run == 'true' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.meta.outputs.head_sha }}
+
+      - name: Prepare role instructions
+        id: prompt
+        if: ${{ success() && steps.meta.outputs.should_run == 'true' }}
+        env:
+          HEAD_SHA: ${{ steps.meta.outputs.head_sha }}
+        run: |
+          cat <<'__AI_REVIEW_ROLE_PROMPT_EOF__' > "$RUNNER_TEMP/role_prompt.md"
+          {{CODE_REVIEW_PROMPT}}
+          __AI_REVIEW_ROLE_PROMPT_EOF__
+          python3 - <<'__AI_REVIEW_PREPARE_EOF__'
+          {{PREPARE_PROMPT_SCRIPT}}
+          __AI_REVIEW_PREPARE_EOF__
+
+      - name: Run Gemini Review
+        if: ${{ success() && steps.meta.outputs.should_run == 'true' }}
+        uses: derailed-dash/gemini-review-action@90cd41c5d6617e75b7cbbc59f2a471984ca5aeed # v1.13.1
+        with:
+          gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          gemini_model: ${{ inputs.gemini_model }}
+          language: ${{ inputs.language }}
+          service_tier: ${{ inputs.service_tier }}
+          thinking_level: ${{ inputs.thinking_level }}
+          persona: "straight"
+          include_comment_history: "true"
+          custom_instructions: ${{ steps.prompt.outputs.instructions }}
+          diff_exclude_patterns: ${{ inputs.diff_exclude_patterns }}
+          context_exclude_patterns: ${{ inputs.context_exclude_patterns }}
+          extra_context_files: ${{ inputs.extra_context_files }}
+          context_mode: ${{ inputs.context_mode }}
+          enable_preflight_router: ${{ inputs.enable_preflight_router && 'true' || 'false' }}
+          skip_inline_suggestions: ${{ inputs.skip_inline_suggestions && 'true' || 'false' }}
+
+      - name: Evaluate verdict gate
+        if: ${{ success() && steps.meta.outputs.should_run == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.meta.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.meta.outputs.head_sha }}
+          ROLE_TAG: "[Code Review]"
+          STATUS_CONTEXT: "ai-review / code"
+          START_TIME: ${{ steps.meta.outputs.start_time }}
+          FAIL_ON_CRITICAL: ${{ inputs.fail_on_critical && 'true' || 'false' }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python3 - <<'__AI_REVIEW_GATE_EOF__'
+          {{VERDICT_GATE_SCRIPT}}
+          __AI_REVIEW_GATE_EOF__
+
+  security-review:
+    name: AI Security Review
+    if: |
+      inputs.security_review && (
+        (
+          github.event_name == 'pull_request' &&
+          !github.event.pull_request.draft &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.user.type != 'Bot'
+        ) || (
+          github.event_name == 'issue_comment' &&
+          github.event.issue.pull_request &&
+          startsWith(github.event.comment.body, '/gemini-review') &&
+          contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
+        )
+      )
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ai-security-review-${{ github.repository }}-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      statuses: write
+      checks: write
+    steps:
+      - name: Preflight & PR metadata
+        id: meta
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SKIP_IF_NO_API_KEY: ${{ inputs.skip_if_no_api_key && 'true' || 'false' }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_EVENT_PATH: ${{ github.event_path }}
+        run: |
+          python3 - <<'__AI_REVIEW_META_EOF__'
+          {{META_SCRIPT}}
+          __AI_REVIEW_META_EOF__
+
+      - name: Checkout PR head
+        if: ${{ success() && steps.meta.outputs.should_run == 'true' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.meta.outputs.head_sha }}
+
+      - name: Prepare role instructions
+        id: prompt
+        if: ${{ success() && steps.meta.outputs.should_run == 'true' }}
+        env:
+          HEAD_SHA: ${{ steps.meta.outputs.head_sha }}
+        run: |
+          cat <<'__AI_REVIEW_ROLE_PROMPT_EOF__' > "$RUNNER_TEMP/role_prompt.md"
+          {{SECURITY_REVIEW_PROMPT}}
+          __AI_REVIEW_ROLE_PROMPT_EOF__
+          python3 - <<'__AI_REVIEW_PREPARE_EOF__'
+          {{PREPARE_PROMPT_SCRIPT}}
+          __AI_REVIEW_PREPARE_EOF__
+
+      - name: Run Gemini Review
+        if: ${{ success() && steps.meta.outputs.should_run == 'true' }}
+        uses: derailed-dash/gemini-review-action@90cd41c5d6617e75b7cbbc59f2a471984ca5aeed # v1.13.1
+        with:
+          gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          gemini_model: ${{ inputs.gemini_model }}
+          language: ${{ inputs.language }}
+          service_tier: ${{ inputs.service_tier }}
+          thinking_level: ${{ inputs.thinking_level }}
+          persona: "straight"
+          include_comment_history: "false"
+          custom_instructions: ${{ steps.prompt.outputs.instructions }}
+          diff_exclude_patterns: ${{ inputs.diff_exclude_patterns }}
+          context_exclude_patterns: ${{ inputs.context_exclude_patterns }}
+          extra_context_files: ${{ inputs.extra_context_files }}
+          context_mode: ${{ inputs.context_mode }}
+          enable_preflight_router: ${{ inputs.enable_preflight_router && 'true' || 'false' }}
+          skip_inline_suggestions: ${{ inputs.skip_inline_suggestions && 'true' || 'false' }}
+
+      - name: Evaluate verdict gate
+        if: ${{ success() && steps.meta.outputs.should_run == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.meta.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.meta.outputs.head_sha }}
+          ROLE_TAG: "[Security Review]"
+          STATUS_CONTEXT: "ai-review / security"
+          START_TIME: ${{ steps.meta.outputs.start_time }}
+          FAIL_ON_CRITICAL: ${{ inputs.fail_on_critical && 'true' || 'false' }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python3 - <<'__AI_REVIEW_GATE_EOF__'
+          {{VERDICT_GATE_SCRIPT}}
+          __AI_REVIEW_GATE_EOF__

@@ -1,0 +1,38 @@
+name: AI Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  issue_comment:
+    types: [created]
+
+jobs:
+  ai-review:
+    if: |
+      (
+        github.event_name == 'pull_request' &&
+        !github.event.pull_request.draft &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.user.type != 'Bot'
+      ) || (
+        github.event_name == 'issue_comment' &&
+        github.event.issue.pull_request &&
+        startsWith(github.event.comment.body, '/gemini-review') &&
+        contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
+      )
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      statuses: write
+      checks: write
+    uses: danilbogdan/ai-review-workflows/.github/workflows/pr-review.yml@v1
+    with:
+      gemini_model: "gemini-4-hydrogen"
+      language: "English (US)"
+      security_review: true
+      fail_on_critical: true
+      # diff_exclude_patterns: "package-lock.json,uv.lock"
+      # context_exclude_patterns: "dist/**,package-lock.json"
+    secrets:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
